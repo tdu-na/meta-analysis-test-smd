@@ -1,0 +1,231 @@
+---
+title: "sim"
+format: html
+editor: source
+---
+
+```{r library, include=FALSE}
+library(tidyverse)
+```
+
+
+```{r sim_data create}
+# ------------------------------------------------------------
+# Belief Updating Data Simulation (Japan vs Western)
+# BR is fixed per event, identical for all participants
+# ------------------------------------------------------------
+
+set.seed(123)
+
+# parameters
+n_participants <- 200
+n_events <- 40
+
+# assign cultures: 1 = Japanese, 0 = Western
+is_jp <- c(rep(1, 100), rep(0, 100))
+
+# cultural update strengths
+update_jp <- 0.10   # Japanese: weaker update
+update_west <- 0.70 # Western: stronger update
+
+# ------------------------------------------------------------
+# 1. まず「固定BR」をイベントごとに生成
+# ------------------------------------------------------------
+BR_fixed <- sample(4:77, n_events, replace = TRUE)
+BR_fixed_df <- data.frame(Event = 1:n_events, BR = BR_fixed)
+# ------------------------------------------------------------
+# 2. 行データを生成
+# ------------------------------------------------------------
+rows <- list()
+row_id <- 1
+
+for (pid in 1:n_participants) {
+  
+  culture <- is_jp[pid]  # 1=JP, 0=Western
+  response_time <- round(rnorm(1, mean = 1500, sd = 180))
+  for (event in 1:n_events) {
+    
+    # ---------------------------
+    # Valence (1–5) and category
+    # ---------------------------
+    valence <- sample(1:5, 1)
+    valence2 <- ifelse(valence %in% c(1,2), "Negative",
+                       ifelse(valence == 3, "Neutral", "Positive"))
+    
+    # ---------------------------
+    # E1, eBR は参加者ごとに変動
+    # BR は固定値（イベントごとに同じ）
+    # ---------------------------
+    E1  <- sample(3:77, 1)
+    eBR <- sample(3:77, 1)
+    BR  <- BR_fixed[event]   # ★固定BR
+    
+    # ---------------------------
+    # Belief Update
+    # E2 = E1 + α(BR − E1)
+    # ---------------------------
+    alpha <- ifelse(culture == 1, update_jp, update_west)
+    
+    E2 <- round(E1 + alpha * (BR - E1))
+    E2 <- max(3, min(E2, 77))
+    
+    BRRecall <- sample(3:77, 1)
+    
+    rows[[row_id]] <- data.frame(
+      Participant = pid,
+      Event = event,
+      Valence = valence,
+      Valence2 = valence2,
+      E1 = E1,
+      eBR = eBR,
+      BR = BR,
+      E2 = E2,
+      BRRecall = BRRecall,
+      response_time = response_time,
+      is_jp = culture
+    )
+    
+    row_id <- row_id + 1
+  }
+}
+
+
+# ------------------------------------------------------------
+# 3. 結合して保存
+# ------------------------------------------------------------
+df <- do.call(rbind, rows)
+df <- df |> mutate(info_valence = case_when(
+    Valence2 == 'Positive' & (E1 - BR) > 0 ~ 'bad_news',
+    Valence2 == 'Positive' & (E1 - BR) < 0 ~ 'good_news',
+    Valence2 == 'Negative' & (E1 - BR) > 0 ~ 'good_news',
+    Valence2 == 'Negative' & (E1 - BR) < 0 ~ 'bad_news',
+    TRUE ~ NA_character_
+  ),
+  update = case_when(
+    E1 > BR ~ E1 - E2,
+    E1 < BR ~ E2 - E1
+  ),
+  estimation_error = abs(E1 - BR))
+
+# write.csv(df, "simulated_meta_culture_data.csv", row.names = FALSE)
+
+# cat("Simulation completed! → saved as simulated_meta_culture_data.csv\n")
+
+```
+
+
+
+```{r df_mean create}
+df_mean <-  df |>
+  dplyr::filter(Valence2 != "Neutral" | estimation_error != 0) |> 
+  group_by(Valence2, info_valence, is_jp) |> 
+  summarise(mean_update = mean(update),
+            SEM = sd(update, na.rm = TRUE) / sqrt(n()),
+            .groups = "drop") |> 
+  na.omit()
+
+# info_valenceの因子レベルを設定
+df_mean$info_valence <- factor(df_mean$info_valence, levels = c("good_news", "bad_news"))
+```
+
+
+```{r plot}
+df_mean |> 
+  ggplot(aes(x = Valence2, y = mean_update, fill = info_valence)) +
+  geom_bar(stat = "identity", position = "dodge", color = "black") +
+  geom_errorbar(aes(ymin = mean_update - SEM, ymax = mean_update + SEM),
+                width = .1, position = position_dodge(0.9)) +
+  facet_wrap(~ is_jp, labeller = labeller(is_jp = c(`0` = "Western", `1` = "Japanese"))) +
+  scale_fill_manual(values = c("blue", "red")) +
+  theme_classic(base_size = 18)
+
+```
+
+
+```{r Adjusted g}
+compute_hedges_g <- function(df) {
+  # E = Good News
+  y_E <- df$update[df$info_valence == "good_news" & !is.na(df$info_valence)]
+  # C = Bad News
+  y_C <- df$update[df$info_valence == "bad_news" & !is.na(df$info_valence)]
+  
+  n_E <- length(y_E)
+  n_C <- length(y_C)
+  
+  mean_E <- mean(y_E)
+  mean_C <- mean(y_C)
+  
+  var_E <- var(y_E)
+  var_C <- var(y_C)
+  
+  # pooled variance S_p^2
+  Sp2 <- ((n_E - 1) * var_E + (n_C - 1) * var_C) / (n_E + n_C - 2)
+  Sp <- sqrt(Sp2)
+  
+  # Hedges' g
+  g <- (mean_E - mean_C) / Sp
+  
+  # bias correction J(m)
+  m <- n_E + n_C - 2
+  Jm <- 1 - (3 / (4 * m - 1))
+  
+  # bias-corrected g'
+  delta_hat <- Jm * g
+  
+  # Fixed Effects Model v
+  v = (n_E + n_C) / (n_E * n_C) + (delta_hat^2) / (2 * (n_E + n_C))
+  
+  se = sqrt(v)
+  
+  return(data.frame(
+    mean_E = mean_E,
+    mean_C = mean_C,
+    delta_hat = delta_hat,
+    v = v,
+    se = se,
+    w = 1/v
+  ))
+}
+
+# ---------------------------
+# 3. 日本と西欧で g を計算
+# ---------------------------
+
+df_jp <- subset(df, is_jp == 1)
+df_we <- subset(df, is_jp == 0)
+
+res_jp <- compute_hedges_g(df_jp)
+res_jp$is_jp <- 1
+res_we <- compute_hedges_g(df_we)
+res_we$is_jp <- 0
+
+res_all <- rbind(res_jp, res_we)
+res_all <- res_all |> mutate(wT = w * delta_hat)
+
+```
+
+```{r fixed effects models}
+T_dot <- sum(res_all$wT) / sum(res_all$w)
+v_dot <- 1 / sum(res_all$w)
+
+cat("lower:", T_dot - 1.96 * sqrt(v_dot), "\n")
+cat("upper:", T_dot + 1.96 * sqrt(v_dot), "\n")
+cat("test statistic:", T_dot / sqrt(v_dot))
+```
+
+
+```{r random effects models}
+sigma_theta2 <- sd(res_all$delta_hat) - sum(res_all$v) / nrow(res_all)
+res_all <- res_all |> mutate(v_star = sigma_theta2 + v,
+                             w_star = 1 / v_star,
+                             wT_star = w_star * delta_hat)
+
+T_dot_star <- sum(res_all$wT_star) / sum(res_all$w_star)
+v_dot_star <- 1 / sum(res_all$w_star)
+
+cat("lower:", T_dot_star - 1.96 * sqrt(v_dot_star), "\n")
+cat("upper:", T_dot_star + 1.96 * sqrt(v_dot_star), "\n")
+cat("test statistic:", T_dot_star / sqrt(v_dot_star))
+```
+
+
